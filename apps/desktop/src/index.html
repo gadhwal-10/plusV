@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; img-src data:; style-src 'unsafe-inline';"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>plusV</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #f4f6f9;
+        --card: #ffffff;
+        --border: #dce2ea;
+        --text: #111827;
+        --muted: #5b6678;
+        --input-bg: #f9fafc;
+        --accent: #1f5eff;
+        --accent-text: #ffffff;
+        --secondary-bg: #eaeff6;
+        --ok-bg: #e9f8ef;
+        --ok-text: #146c3b;
+        --err-bg: #fdecec;
+        --err-text: #9b1c1c;
+        --code-bg: #eef4ff;
+        --code-border: #c7daff;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0e1117;
+          --card: #161b24;
+          --border: #283140;
+          --text: #f3f6fb;
+          --muted: #9aa6b8;
+          --input-bg: #0f141c;
+          --accent: #4c82ff;
+          --accent-text: #ffffff;
+          --secondary-bg: #232b38;
+          --ok-bg: #122a1e;
+          --ok-text: #7be0a3;
+          --err-bg: #321618;
+          --err-text: #fca5a5;
+          --code-bg: #16233b;
+          --code-border: #2a4370;
+        }
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        padding: 18px;
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      h1 { margin: 0; font-size: 22px; letter-spacing: -0.3px; }
+      .subtitle { margin: 2px 0 0; font-size: 13px; color: var(--muted); }
+      .card {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+      .card-title { font-size: 14px; font-weight: 600; }
+      .badge { font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+      .status-pill {
+        display: inline-block;
+        padding: 3px 9px;
+        border-radius: 999px;
+        font-size: 12px;
+        font-weight: 600;
+      }
+      .status-connected { background: var(--ok-bg); color: var(--ok-text); }
+      .status-neutral { background: var(--secondary-bg); color: var(--text); }
+      .status-error { background: var(--err-bg); color: var(--err-text); }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; }
+      .muted { font-size: 12px; color: var(--muted); line-height: 1.45; }
+      input[type='text'] {
+        width: 100%;
+        background: var(--input-bg);
+        color: var(--text);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 8px 10px;
+        font-size: 13px;
+        font-family: inherit;
+      }
+      .buttons { display: flex; gap: 8px; }
+      button {
+        border: none;
+        border-radius: 8px;
+        padding: 9px 12px;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .primary { flex: 1; background: var(--accent); color: var(--accent-text); }
+      .secondary { background: var(--secondary-bg); color: var(--text); }
+      .qr-box {
+        display: none;
+        flex-direction: column;
+        align-items: center;
+        gap: 8px;
+        padding: 10px;
+        background: var(--input-bg);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+      }
+      .qr-box.visible { display: flex; }
+      .qr-box img { width: 200px; height: 200px; border-radius: 6px; background: #ffffff; }
+      .code-box {
+        display: none;
+        background: var(--code-bg);
+        border: 1px solid var(--code-border);
+        border-radius: 10px;
+        padding: 10px 12px;
+        flex-direction: column;
+        gap: 4px;
+      }
+      .code-box.visible { display: flex; }
+      .code-value {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 20px;
+        font-weight: 700;
+        letter-spacing: 2px;
+      }
+      .switch-grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+      }
+      .switch-tile {
+        background: var(--input-bg);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 9px 10px;
+      }
+      .switch-label { font-size: 11.5px; color: var(--muted); }
+      .switch-value { font-size: 14px; font-weight: 600; margin-top: 2px; }
+      .event-line { font-size: 12px; color: var(--muted); }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>plusV</h1>
+      <p class="subtitle">Local encrypted clipboard sync · Status and pairing</p>
+    </header>
+
+    <section class="card">
+      <div class="row">
+        <span class="card-title">Status</span>
+        <span id="status-pill" class="status-pill status-neutral">Starting...</span>
+      </div>
+      <div class="mono" id="address-line">Port: —</div>
+      <div class="event-line" id="event-line">Initializing...</div>
+
+      <div id="code-box" class="code-box">
+        <div class="muted">Confirmation code (must match phone)</div>
+        <div id="code-value" class="code-value">--- ---</div>
+      </div>
+
+      <div class="switch-grid">
+        <div class="switch-tile">
+          <div class="switch-label">Computer → Phone</div>
+          <div id="c2p-value" class="switch-value">Off</div>
+        </div>
+        <div class="switch-tile">
+          <div class="switch-label">Phone → Computer</div>
+          <div id="p2c-value" class="switch-value">Off</div>
+        </div>
+      </div>
+      <div class="muted">
+        Sync switches and unpair controls are located only in the phone app.
+        No clipboard text is logged or saved to disk.
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="row">
+        <span class="card-title">Pair Phone (QR · 2 min expiry)</span>
+        <span id="expiry-badge" class="badge"></span>
+      </div>
+      <div class="muted">
+        For an Android <strong>emulator</strong>, enter <span class="mono">10.0.2.2</span>
+        before generating the QR code.
+      </div>
+      <input
+        id="host-input"
+        type="text"
+        placeholder="LAN IP (auto) or 10.0.2.2 for Android emulator"
+      />
+      <div class="buttons">
+        <button id="pair-btn" class="primary">Generate pairing QR</button>
+        <button id="cancel-pair-btn" class="secondary" hidden>Cancel</button>
+      </div>
+
+      <div id="qr-box" class="qr-box">
+        <img id="qr-img" alt="plusV pairing QR code" />
+        <button id="copy-qr-btn" class="secondary">Copy QR data (for emulator)</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <span class="card-title">Connection tips</span>
+      <div class="muted">
+        • Keep your phone and computer on the same Wi-Fi / LAN.<br />
+        • If prompted by macOS or Windows Firewall, allow incoming connections on TCP port
+        <span class="mono">45873</span> for private networks.<br />
+        • If your computer&apos;s IP changes, update <em>Host IP</em> in the phone app.
+      </div>
+    </section>
+
+    <script type="module" src="./renderer.js"></script>
+  </body>
+</html>

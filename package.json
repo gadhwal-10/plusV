@@ -1,0 +1,26 @@
+{
+  "name": "plusv",
+  "private": true,
+  "version": "0.1.0",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "core:build": "npm --workspace=@plusv/core run build",
+    "core:typecheck": "npm --workspace=@plusv/core run typecheck",
+    "desktop:build": "npm run core:build && npm --workspace=@plusv/desktop run build",
+    "desktop:start": "npm run desktop:build && npm --workspace=@plusv/desktop run start",
+    "desktop:dist:mac": "npm run desktop:build && npm --workspace=@plusv/desktop run dist:mac",
+    "desktop:dist:win": "npm run desktop:build && npm --workspace=@plusv/desktop run dist:win",
+    "desktop:typecheck": "npm --workspace=@plusv/desktop run typecheck",
+    "mobile:start": "npm --workspace=@plusv/mobile run start",
+    "mobile:android": "npm --workspace=@plusv/mobile run android",
+    "mobile:typecheck": "npm --workspace=@plusv/mobile run typecheck",
+    "test": "npm --workspace=@plusv/core run test",
+    "typecheck": "npm run core:build && npm run core:typecheck && npm run desktop:typecheck && npm run mobile:typecheck"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
