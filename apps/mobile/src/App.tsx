@@ -130,6 +130,7 @@ function MainScreen(): React.JSX.Element {
   const syncEngineRef = useRef<SyncEngine>(new SyncEngine());
   const appStateRef = useRef<string>(AppState.currentState ?? 'active');
   const sendInFlightRef = useRef<boolean>(false);
+  const sendAgainRef = useRef<boolean>(false);
   const consentRef = useRef<StoredConsentState>(consent);
   // Holds only the single latest text received while backgrounded (memory only, never persisted).
   const pendingInboundRef = useRef<{ text: string; hash: string; byteLength: number } | null>(null);
@@ -161,48 +162,55 @@ function MainScreen(): React.JSX.Element {
   }, []);
 
   const checkAndSendPhoneClipboard = useCallback(async (): Promise<void> => {
-    const client = clientRef.current;
-    const engine = syncEngineRef.current;
-    if (
-      client === null ||
-      !client.isConnected() ||
-      sendInFlightRef.current ||
-      appStateRef.current !== 'active' ||
-      !engine.isSettingsReady() ||
-      !engine.isDirectionEnabled('p2c')
-    ) {
+    if (sendInFlightRef.current) {
+      sendAgainRef.current = true; // Check again when the current send finishes.
       return;
     }
-
-    const result = await readClipboardText();
-    if (!result.ok) {
-      if (result.reason === 'too_large') {
-        setBanner({
-          tone: 'error',
-          text: `Skipped clipboard item (${formatBytes(result.byteLength)} exceeds 256 KB limit).`,
-        });
-      }
-      return;
-    }
-    if (result.kind !== 'text') {
-      return;
-    }
-
-    const decision = engine.evaluateOutbound('p2c', result.text, false);
-    if (!decision.send) {
-      return;
-    }
-
     sendInFlightRef.current = true;
+
     try {
-      const sent = await client.sendClipboardText(result.text);
-      if (sent) {
-        engine.recordSent(decision.hash);
-        setBanner({
-          tone: 'success',
-          text: `Synced ${formatBytes(decision.byteLength)} to computer (encrypted).`,
-        });
-      }
+      do {
+        sendAgainRef.current = false;
+        const client = clientRef.current;
+        const engine = syncEngineRef.current;
+        if (
+          client === null ||
+          !client.isConnected() ||
+          appStateRef.current !== 'active' ||
+          !engine.isSettingsReady() ||
+          !engine.isDirectionEnabled('p2c')
+        ) {
+          break;
+        }
+
+        const result = await readClipboardText();
+        if (!result.ok) {
+          if (result.reason === 'too_large') {
+            setBanner({
+              tone: 'error',
+              text: `Skipped clipboard item (${formatBytes(result.byteLength)} exceeds 256 KB limit).`,
+            });
+          }
+          continue;
+        }
+        if (result.kind !== 'text') {
+          continue;
+        }
+
+        const decision = engine.evaluateOutbound('p2c', result.text, false);
+        if (!decision.send) {
+          continue;
+        }
+
+        const sent = await client.sendClipboardText(result.text);
+        if (sent) {
+          engine.recordSent(decision.hash);
+          setBanner({
+            tone: 'success',
+            text: `Synced ${formatBytes(decision.byteLength)} to computer (encrypted).`,
+          });
+        }
+      } while (sendAgainRef.current);
     } finally {
       sendInFlightRef.current = false;
     }

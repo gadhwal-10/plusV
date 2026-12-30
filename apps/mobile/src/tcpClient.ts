@@ -1,7 +1,7 @@
+import { AppState } from 'react-native';
 import * as Crypto from 'expo-crypto';
 import TcpSocket from 'react-native-tcp-socket';
 import {
-  ACK_TIMEOUT_MS,
   CryptoError,
   DirectionalSessionCipher,
   FrameDecoder,
@@ -10,7 +10,6 @@ import {
   MAX_CLIPBOARD_BYTES,
   PROTOCOL_VERSION,
   ProtocolError,
-  RECONNECT_BACKOFF_MS,
   SESSION_NONCE_BYTES,
   base64ToBytes,
   bytesToBase64,
@@ -38,6 +37,12 @@ import {
   type StoredPairingRecord,
   type SyncSettings,
 } from '@plusv/core';
+
+const ACK_WAIT_MS = 3000;
+const CONNECT_TIMEOUT_MS = 3000;
+const PAIR_CONNECT_TIMEOUT_MS = 5000;
+const HEARTBEAT_MS = 5000;
+const BACKOFF_MS = [250, 500, 1000, 2000, 3000];
 
 const secureRandom = (length: number): Uint8Array => Crypto.getRandomBytes(length);
 
@@ -93,13 +98,25 @@ export class EncryptedTcpClient {
   private readonly decoder = new FrameDecoder();
   private readonly pendingAcks = new Map<string, PendingAck>();
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectAttempt = 0;
   private shouldStayConnected = false;
   private targetHost = '';
   private targetPort = 0;
+  private lastSettings: SyncSettings | null = null;
+  private unsentText: string | null = null;
+  private textSequence = 0;
 
   constructor(callbacks: TcpClientCallbacks) {
     this.callbacks = callbacks;
+    // Retry at once when the app returns to the foreground.
+    AppState.addEventListener('change', (state) => {
+      if (state === 'active' && this.shouldStayConnected && this.reconnectTimer !== null) {
+        this.clearReconnectTimer();
+        this.reconnectAttempt = 0;
+        this.openSocket('reconnecting');
+      }
+    });
   }
 
   public isConnected(): boolean {
@@ -120,21 +137,13 @@ export class EncryptedTcpClient {
       return { ok: false, error: 'Could not read pairing QR code.' };
     }
 
-    const host =
-      hostOverride && hostOverride.trim().length > 0 ? hostOverride.trim() : parsedQr.host;
+    const host = hostOverride?.trim() || parsedQr.host;
     const phoneKeyPair = generateX25519KeyPair(secureRandom);
 
     this.disconnect();
-    this.pendingPairing = {
-      parsedQr,
-      phoneKeyPair,
-      host,
-      port: parsedQr.port,
-    };
-    this.shouldStayConnected = false;
+    this.pendingPairing = { parsedQr, phoneKeyPair, host, port: parsedQr.port };
     this.targetHost = host;
     this.targetPort = parsedQr.port;
-
     this.openSocket('pairing');
     return { ok: true };
   }
@@ -143,8 +152,7 @@ export class EncryptedTcpClient {
     this.disconnect();
     this.activeRecord = record;
     this.shouldStayConnected = true;
-    this.targetHost =
-      hostOverride && hostOverride.trim().length > 0 ? hostOverride.trim() : record.host;
+    this.targetHost = hostOverride?.trim() || record.host;
     this.targetPort = record.port;
     this.reconnectAttempt = 0;
     this.openSocket('connecting');
@@ -154,15 +162,20 @@ export class EncryptedTcpClient {
     this.shouldStayConnected = false;
     this.clearReconnectTimer();
     this.clearHandshakeTimer();
+    this.stopHeartbeat();
     this.pendingPairing = null;
     this.pendingHello = null;
     this.sessionCipher = null;
+    this.lastSettings = null;
+    this.unsentText = null;
+    this.textSequence += 1;
     this.failAllPendingAcks();
 
     if (this.socket !== null) {
       const old = this.socket;
       this.socket = null;
       old.removeAllListeners();
+      old.on('error', () => {});
       old.destroy();
     }
 
@@ -171,16 +184,16 @@ export class EncryptedTcpClient {
   }
 
   public sendSettings(settings: SyncSettings): Promise<boolean> {
+    this.lastSettings = settings;
+    if (!settings.phoneToComputer) {
+      this.unsentText = null;
+      this.textSequence += 1;
+    }
     const id = bytesToHex(secureRandom(8));
     return this.sendInnerWithAck(
       id,
-      {
-        type: 'settings',
-        id,
-        c2p: settings.computerToPhone,
-        p2c: settings.phoneToComputer,
-      },
-      ACK_TIMEOUT_MS,
+      { type: 'settings', id, c2p: settings.computerToPhone, p2c: settings.phoneToComputer },
+      ACK_WAIT_MS,
     );
   }
 
@@ -189,12 +202,20 @@ export class EncryptedTcpClient {
     return this.sendInnerWithAck(id, { type: 'unpair', id }, 1500);
   }
 
-  public sendClipboardText(text: string): Promise<boolean> {
+  public async sendClipboardText(text: string): Promise<boolean> {
     if (text.length === 0 || utf8ByteLength(text) > MAX_CLIPBOARD_BYTES) {
-      return Promise.resolve(false);
+      return false;
     }
+    this.textSequence += 1;
+    const sequence = this.textSequence;
+    this.unsentText = null;
     const id = bytesToHex(secureRandom(8));
-    return this.sendInnerWithAck(id, { type: 'text', id, text }, ACK_TIMEOUT_MS);
+    const ok = await this.sendInnerWithAck(id, { type: 'text', id, text }, ACK_WAIT_MS);
+    // Keep only the newest failed copy, in memory, to resend after reconnecting.
+    if (!ok && sequence === this.textSequence) {
+      this.unsentText = text;
+    }
+    return ok;
   }
 
   private sendInnerWithAck(id: string, message: InnerMessage, timeoutMs: number): Promise<boolean> {
@@ -206,8 +227,7 @@ export class EncryptedTcpClient {
 
     let frame: Uint8Array;
     try {
-      const inner = encodeInnerMessage(message);
-      const encrypted = cipher.encrypt(inner);
+      const encrypted = cipher.encrypt(encodeInnerMessage(message));
       frame = encodeWireMessage({
         v: PROTOCOL_VERSION,
         type: 'enc',
@@ -221,31 +241,27 @@ export class EncryptedTcpClient {
     }
 
     return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        this.pendingAcks.delete(id);
-        resolve(false);
-      }, timeoutMs);
-
-      this.pendingAcks.set(id, { timer, resolve });
-
-      try {
-        socket.write(bytesToBase64(frame), 'base64', (err) => {
-          if (err) {
-            const pending = this.pendingAcks.get(id);
-            if (pending) {
-              clearTimeout(pending.timer);
-              this.pendingAcks.delete(id);
-              pending.resolve(false);
-            }
-          }
-        });
-      } catch {
+      const fail = (): void => {
         const pending = this.pendingAcks.get(id);
         if (pending) {
           clearTimeout(pending.timer);
           this.pendingAcks.delete(id);
           pending.resolve(false);
         }
+        // No ACK or a failed write means the link is dead.
+        this.dropSocket(socket);
+      };
+      const timer = setTimeout(fail, timeoutMs);
+      this.pendingAcks.set(id, { timer, resolve });
+
+      try {
+        socket.write(bytesToBase64(frame), 'base64', (err) => {
+          if (err) {
+            fail();
+          }
+        });
+      } catch {
+        fail();
       }
     });
   }
@@ -264,16 +280,13 @@ export class EncryptedTcpClient {
     );
 
     const socket = TcpSocket.createConnection(
-      {
-        host: this.targetHost,
-        port: this.targetPort,
-        reuseAddress: true,
-      },
+      { host: this.targetHost, port: this.targetPort, reuseAddress: true },
       () => {
         if (this.socket !== socket) {
           return;
         }
-        this.startHandshakeTimer(socket);
+        socket.setNoDelay(true);
+        this.startHandshakeTimer(socket, HANDSHAKE_TIMEOUT_MS);
         if (this.pendingPairing !== null) {
           this.sendPairInit(socket, this.pendingPairing);
         } else if (this.activeRecord !== null) {
@@ -283,12 +296,15 @@ export class EncryptedTcpClient {
     );
 
     this.socket = socket;
+    this.startHandshakeTimer(
+      socket,
+      mode === 'pairing' ? PAIR_CONNECT_TIMEOUT_MS : CONNECT_TIMEOUT_MS,
+    );
 
     socket.on('data', (raw: string | Uint8Array) => {
-      if (this.socket !== socket) {
-        return;
+      if (this.socket === socket) {
+        this.handleChunk(socket, toUint8Array(raw));
       }
-      this.handleChunk(socket, toUint8Array(raw));
     });
 
     socket.on('error', () => {
@@ -296,31 +312,45 @@ export class EncryptedTcpClient {
     });
 
     socket.on('close', () => {
-      if (this.socket !== socket) {
-        return;
-      }
-      this.clearHandshakeTimer();
-      this.socket = null;
-      this.sessionCipher = null;
-      this.pendingHello = null;
-      this.decoder.reset();
-      this.failAllPendingAcks();
-
-      if (this.pendingPairing !== null) {
-        this.pendingPairing = null;
-        this.callbacks.onStateChange(
-          'disconnected',
-          'Pairing connection closed. Check IP/port and generate a new QR code.',
-        );
-        return;
-      }
-
-      if (this.shouldStayConnected && this.activeRecord !== null) {
-        this.scheduleReconnect();
-      } else {
-        this.callbacks.onStateChange('disconnected', 'Disconnected.');
+      if (this.socket === socket) {
+        this.handleClose();
       }
     });
+  }
+
+  private dropSocket(socket: TcpSocket.Socket): void {
+    if (this.socket !== socket) {
+      return;
+    }
+    socket.removeAllListeners();
+    socket.on('error', () => {});
+    socket.destroy();
+    this.handleClose(); // Don't wait for a 'close' event.
+  }
+
+  private handleClose(): void {
+    this.clearHandshakeTimer();
+    this.stopHeartbeat();
+    this.socket = null;
+    this.sessionCipher = null;
+    this.pendingHello = null;
+    this.decoder.reset();
+    this.failAllPendingAcks();
+
+    if (this.pendingPairing !== null) {
+      this.pendingPairing = null;
+      this.callbacks.onStateChange(
+        'disconnected',
+        'Pairing connection closed. Check IP/port and generate a new QR code.',
+      );
+      return;
+    }
+
+    if (this.shouldStayConnected && this.activeRecord !== null) {
+      this.scheduleReconnect();
+    } else {
+      this.callbacks.onStateChange('disconnected', 'Disconnected.');
+    }
   }
 
   private sendPairInit(socket: TcpSocket.Socket, pairing: PendingPairing): void {
@@ -340,12 +370,12 @@ export class EncryptedTcpClient {
 
   private sendHello(socket: TcpSocket.Socket, record: StoredPairingRecord): void {
     const clientNonce = secureRandom(SESSION_NONCE_BYTES);
-    const pairId = base64ToBytes(record.pairIdBase64);
-    const rootP2D = base64ToBytes(record.phoneToDesktopKeyBase64);
-    const mac = computeHelloMac(rootP2D, pairId, clientNonce);
-
+    const mac = computeHelloMac(
+      base64ToBytes(record.phoneToDesktopKeyBase64),
+      base64ToBytes(record.pairIdBase64),
+      clientNonce,
+    );
     this.pendingHello = { record, clientNonce };
-
     const frame = encodeWireMessage({
       v: PROTOCOL_VERSION,
       type: 'hello',
@@ -379,17 +409,14 @@ export class EncryptedTcpClient {
           socket.destroy();
           return;
         }
-
         if (wire.type === 'pair_ack') {
           this.handlePairAck(socket, wire.pairId, wire.mac);
           continue;
         }
-
         if (wire.type === 'hello_ack') {
           this.handleHelloAck(socket, wire.serverNonce, wire.mac);
           continue;
         }
-
         if (wire.type === 'enc') {
           this.handleEncrypted(socket, wire);
           continue;
@@ -432,9 +459,6 @@ export class EncryptedTcpClient {
       pairing.phoneKeyPair.publicKey,
       pairing.parsedQr.pairingSecret,
     );
-
-    const receivedPairId = base64ToBytes(pairIdBase64);
-    const receivedMac = base64ToBytes(macBase64);
     const expectedMac = computePairAckMac(
       pairing.parsedQr.pairingSecret,
       pairing.parsedQr.desktopPublicKey,
@@ -443,8 +467,8 @@ export class EncryptedTcpClient {
     );
 
     if (
-      !constantTimeEqual(derived.pairId, receivedPairId) ||
-      !verifyMac(expectedMac, receivedMac)
+      !constantTimeEqual(derived.pairId, base64ToBytes(pairIdBase64)) ||
+      !verifyMac(expectedMac, base64ToBytes(macBase64))
     ) {
       this.pendingPairing = null;
       this.callbacks.onStateChange('disconnected', 'Desktop authentication failed during pairing.');
@@ -468,7 +492,7 @@ export class EncryptedTcpClient {
     this.shouldStayConnected = true;
     this.callbacks.onPaired(record);
 
-    this.startHandshakeTimer(socket);
+    this.startHandshakeTimer(socket, HANDSHAKE_TIMEOUT_MS);
     this.sendHello(socket, record);
   }
 
@@ -487,10 +511,9 @@ export class EncryptedTcpClient {
     const rootD2P = base64ToBytes(hello.record.desktopToPhoneKeyBase64);
     const rootP2D = base64ToBytes(hello.record.phoneToDesktopKeyBase64);
     const serverNonce = base64ToBytes(serverNonceBase64);
-    const receivedMac = base64ToBytes(macBase64);
 
     const expectedMac = computeHelloAckMac(rootD2P, pairId, hello.clientNonce, serverNonce);
-    if (!verifyMac(expectedMac, receivedMac)) {
+    if (!verifyMac(expectedMac, base64ToBytes(macBase64))) {
       this.pendingHello = null;
       this.callbacks.onStateChange('reconnecting', 'Desktop session authentication failed.');
       socket.destroy();
@@ -501,7 +524,6 @@ export class EncryptedTcpClient {
     this.clearHandshakeTimer();
     this.pendingHello = null;
     this.reconnectAttempt = 0;
-
     this.sessionCipher = new DirectionalSessionCipher(
       sessionKeys.phoneToDesktopKey,
       sessionKeys.desktopToPhoneKey,
@@ -513,6 +535,22 @@ export class EncryptedTcpClient {
       'connected',
       `Encrypted session with ${this.targetHost}:${this.targetPort}.`,
     );
+    this.startHeartbeat();
+    this.resendUnsent();
+  }
+
+  private resendUnsent(): void {
+    const text = this.unsentText;
+    if (text === null) {
+      return;
+    }
+    // Settings go first so the desktop applies the switches before the text.
+    if (this.lastSettings !== null) {
+      void this.sendSettings(this.lastSettings);
+    }
+    if (this.unsentText !== null) {
+      void this.sendClipboardText(text);
+    }
   }
 
   private handleEncrypted(
@@ -552,12 +590,8 @@ export class EncryptedTcpClient {
       return;
     }
 
-    // Never log message.text.
-    const byteLen = utf8ByteLength(message.text);
-    this.callbacks.onTextReceived(message.text, byteLen);
-
-    const ackPlaintext = encodeInnerMessage({ type: 'ack', id: message.id });
-    const encryptedAck = cipher.encrypt(ackPlaintext);
+    // ACK first so slow clipboard work can't delay it. Never log message.text.
+    const encryptedAck = cipher.encrypt(encodeInnerMessage({ type: 'ack', id: message.id }));
     if (!socket.destroyed) {
       socket.write(
         bytesToBase64(
@@ -573,15 +607,33 @@ export class EncryptedTcpClient {
         'base64',
       );
     }
+    this.callbacks.onTextReceived(message.text, utf8ByteLength(message.text));
   }
 
-  private startHandshakeTimer(socket: TcpSocket.Socket): void {
+  private startHeartbeat(): void {
+    this.stopHeartbeat();
+    // Resending the current settings doubles as a ping (no protocol change).
+    this.heartbeatTimer = setInterval(() => {
+      if (this.lastSettings !== null) {
+        void this.sendSettings(this.lastSettings);
+      }
+    }, HEARTBEAT_MS);
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer !== null) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+  }
+
+  private startHandshakeTimer(socket: TcpSocket.Socket, ms: number): void {
     this.clearHandshakeTimer();
     this.handshakeTimer = setTimeout(() => {
-      if (this.socket === socket && this.sessionCipher === null) {
-        socket.destroy();
+      if (this.sessionCipher === null) {
+        this.dropSocket(socket);
       }
-    }, HANDSHAKE_TIMEOUT_MS);
+    }, ms);
   }
 
   private clearHandshakeTimer(): void {
@@ -593,14 +645,11 @@ export class EncryptedTcpClient {
 
   private scheduleReconnect(): void {
     this.clearReconnectTimer();
-    const index = Math.min(this.reconnectAttempt, RECONNECT_BACKOFF_MS.length - 1);
-    const delayMs = RECONNECT_BACKOFF_MS[index] ?? 1000;
+    const index = Math.min(this.reconnectAttempt, BACKOFF_MS.length - 1);
+    const delayMs = BACKOFF_MS[index] ?? 1000;
     this.reconnectAttempt += 1;
 
-    this.callbacks.onStateChange(
-      'reconnecting',
-      `Connection lost. Retrying in ${Math.round(delayMs / 1000)}s...`,
-    );
+    this.callbacks.onStateChange('reconnecting', 'Connection lost. Retrying...');
 
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
