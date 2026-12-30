@@ -2,7 +2,6 @@ import { randomBytes as nodeRandomBytes } from 'node:crypto';
 import * as net from 'node:net';
 import * as os from 'node:os';
 import {
-  ACK_TIMEOUT_MS,
   CryptoError,
   DEFAULT_PORT,
   DirectionalSessionCipher,
@@ -37,6 +36,8 @@ import {
   type StoredPairingRecord,
   type SyncSettings,
 } from '@plusv/core';
+
+const ACK_WAIT_MS = 3000;
 
 const secureRandom = (length: number): Uint8Array => new Uint8Array(nodeRandomBytes(length));
 
@@ -99,6 +100,9 @@ export class EncryptedTcpServer {
   private activePairing: ActivePairingSession | null = null;
   private readonly decoder = new FrameDecoder();
   private readonly pendingAcks = new Map<string, PendingAck>();
+  private lastSettings: SyncSettings | null = null;
+  private unsentText: string | null = null;
+  private textSequence = 0;
 
   constructor(
     callbacks: TcpServerCallbacks,
@@ -136,6 +140,7 @@ export class EncryptedTcpServer {
 
   public stop(): void {
     this.cancelPairing();
+    this.forgetUnsent();
     this.closeActiveSocket('Server stopped.');
     if (this.server !== null) {
       this.server.close();
@@ -184,10 +189,23 @@ export class EncryptedTcpServer {
   public clearPairingRecord(): void {
     this.pairingRecord = null;
     this.cancelPairing();
+    this.forgetUnsent();
     this.closeActiveSocket('Unpaired by phone.');
   }
 
-  public sendClipboardText(text: string): Promise<boolean> {
+  public async sendClipboardText(text: string): Promise<boolean> {
+    this.textSequence += 1;
+    const sequence = this.textSequence;
+    this.unsentText = null;
+    const ok = await this.writeText(text);
+    // Keep only the newest failed copy, in memory, to resend after reconnecting.
+    if (!ok && sequence === this.textSequence) {
+      this.unsentText = text;
+    }
+    return ok;
+  }
+
+  private writeText(text: string): Promise<boolean> {
     if (text.length === 0 || utf8ByteLength(text) > MAX_CLIPBOARD_BYTES) {
       return Promise.resolve(false);
     }
@@ -219,7 +237,11 @@ export class EncryptedTcpServer {
       const timer = setTimeout(() => {
         this.pendingAcks.delete(id);
         resolve(false);
-      }, ACK_TIMEOUT_MS);
+        if (this.activeSocket === socket) {
+          this.closeActiveSocket('Phone stopped responding.');
+          this.callbacks.onClientDisconnected('Phone stopped responding.');
+        }
+      }, ACK_WAIT_MS);
 
       this.pendingAcks.set(id, { timer, resolve });
 
@@ -242,6 +264,7 @@ export class EncryptedTcpServer {
     this.decoder.reset();
     this.sessionCipher = null;
     this.activeSocket = socket;
+    this.lastSettings = null;
     socket.setNoDelay(true);
 
     this.handshakeTimer = setTimeout(() => {
@@ -374,6 +397,7 @@ export class EncryptedTcpServer {
     }
 
     this.pairingRecord = record;
+    this.forgetUnsent();
 
     this.clearHandshakeTimer();
     this.handshakeTimer = setTimeout(() => {
@@ -487,10 +511,7 @@ export class EncryptedTcpServer {
 
     if (message.type === 'settings') {
       this.sendEncryptedAck(socket, cipher, message.id);
-      this.callbacks.onSettingsReceived({
-        computerToPhone: message.c2p,
-        phoneToComputer: message.p2c,
-      });
+      this.applySettings({ computerToPhone: message.c2p, phoneToComputer: message.p2c });
       return;
     }
 
@@ -504,6 +525,29 @@ export class EncryptedTcpServer {
     const byteLen = utf8ByteLength(message.text);
     this.callbacks.onTextReceived(message.text, byteLen);
     this.sendEncryptedAck(socket, cipher, message.id);
+  }
+
+  private applySettings(settings: SyncSettings): void {
+    const previous = this.lastSettings;
+    this.lastSettings = settings;
+    // The phone repeats settings as a heartbeat, so only report changes.
+    if (
+      previous === null ||
+      previous.computerToPhone !== settings.computerToPhone ||
+      previous.phoneToComputer !== settings.phoneToComputer
+    ) {
+      this.callbacks.onSettingsReceived(settings);
+    }
+    if (!settings.computerToPhone) {
+      this.forgetUnsent();
+    } else if (this.unsentText !== null) {
+      void this.sendClipboardText(this.unsentText);
+    }
+  }
+
+  private forgetUnsent(): void {
+    this.unsentText = null;
+    this.textSequence += 1;
   }
 
   private sendEncryptedAck(
