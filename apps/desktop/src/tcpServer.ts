@@ -103,6 +103,7 @@ export class EncryptedTcpServer {
   private lastSettings: SyncSettings | null = null;
   private unsentText: string | null = null;
   private textSequence = 0;
+  private readonly seenNonces = new Set<string>();
 
   constructor(
     callbacks: TcpServerCallbacks,
@@ -120,7 +121,7 @@ export class EncryptedTcpServer {
     }
 
     const server = net.createServer((socket) => {
-      this.handleConnection(socket);
+      this.gateConnection(socket);
     });
 
     server.on('error', (err: NodeJS.ErrnoException) => {
@@ -256,6 +257,77 @@ export class EncryptedTcpServer {
         }
       });
     });
+  }
+
+  /** Holds a new connection aside until its first message is authenticated. */
+  private gateConnection(socket: net.Socket): void {
+    const decoder = new FrameDecoder();
+    const chunks: Buffer[] = [];
+    const timer = setTimeout(() => socket.destroy(), HANDSHAKE_TIMEOUT_MS);
+    const ignore = (): void => {};
+    const clear = (): void => clearTimeout(timer);
+    const onData = (chunk: Buffer): void => {
+      chunks.push(chunk);
+      try {
+        const [first] = decoder.push(chunk);
+        if (first === undefined) {
+          return;
+        }
+        if (!this.isGenuine(socket, decodeWireMessage(first))) {
+          socket.off('data', onData);
+          socket.end();
+          return;
+        }
+      } catch {
+        socket.destroy();
+        return;
+      }
+      clear();
+      socket.off('data', onData);
+      socket.off('error', ignore);
+      socket.off('close', clear);
+      this.handleConnection(socket);
+      this.handleChunk(socket, Buffer.concat(chunks));
+    };
+    socket.on('data', onData);
+    socket.on('error', ignore);
+    socket.on('close', clear);
+  }
+
+  private isGenuine(socket: net.Socket, wire: ReturnType<typeof decodeWireMessage>): boolean {
+    if (wire.type === 'pair_init') {
+      const pairing = this.activePairing;
+      const ok =
+        pairing !== null &&
+        !pairing.used &&
+        Date.now() <= pairing.expiresAtMs &&
+        verifyMac(
+          computePairInitMac(pairing.secret, pairing.keyPair.publicKey, base64ToBytes(wire.phonePk)),
+          base64ToBytes(wire.mac),
+        );
+      if (!ok) {
+        this.sendPairError(socket, 'Pairing failed. Generate a new QR code on desktop.');
+      }
+      return ok;
+    }
+    if (wire.type !== 'hello') {
+      return false;
+    }
+    const record = this.pairingRecord;
+    if (record === null || wire.pairId !== record.pairIdBase64) {
+      this.sendPairError(socket, 'Unknown paired device.');
+      return false;
+    }
+    const expected = computeHelloMac(
+      base64ToBytes(record.phoneToDesktopKeyBase64),
+      base64ToBytes(record.pairIdBase64),
+      base64ToBytes(wire.clientNonce),
+    );
+    if (!verifyMac(expected, base64ToBytes(wire.mac)) || this.seenNonces.has(wire.clientNonce)) {
+      return false;
+    }
+    this.seenNonces.add(wire.clientNonce); // Rejects a replayed hello.
+    return true;
   }
 
   private handleConnection(socket: net.Socket): void {
